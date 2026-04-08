@@ -90,6 +90,10 @@ kv() {
 warn() { printf '  %b! %s%b\n' "$Y" "$1" "$Z"; }
 dim()  { printf '  %b%s%b\n' "$D" "$1" "$Z"; }
 
+_plural() {
+    if [ "$1" -eq 1 ]; then printf '%s' "$2"; else printf '%s' "$3"; fi
+}
+
 # ── Box rendering (open boxes, no right border) ───────────
 
 BOX_W=50
@@ -557,7 +561,7 @@ audit_summary() {
     if [ -n "$_SUSPICIOUS" ]; then
         local susp_count
         susp_count=$(printf '%s' "$_SUSPICIOUS" | grep -c '|' 2>/dev/null) || susp_count=0
-        printf '\n    %b! %d suspicious app(s) detected (see below)%b\n' "$R" "$susp_count" "$Z"
+        printf '\n    %b! %d suspicious %s detected (see below)%b\n' "$R" "$susp_count" "$(_plural "$susp_count" app apps)" "$Z"
     fi
 }
 
@@ -1278,7 +1282,7 @@ _is_high_impact_svc() {
 gold_dashboard() {
     [ -z "$_TCC_DATA" ] && return
 
-    box_top "At a glance"
+    box_top "Your Mac right now — Privacy permissions"
     box_empty
 
     # TCC category counts
@@ -1309,7 +1313,7 @@ gold_dashboard() {
     if [ -n "$_SUSPICIOUS" ]; then
         local susp_count
         susp_count=$(printf '%s\n' "$_SUSPICIOUS" | awk 'NF { n++ } END { print n+0 }')
-        box_line "$(printf '%b⚠  %d suspicious app(s)%b' "$R" "$susp_count" "$Z")"
+        box_line "$(printf '%b⚠  %d suspicious %s%b' "$R" "$susp_count" "$(_plural "$susp_count" app apps)" "$Z")"
     fi
 
     # MDM count
@@ -1321,7 +1325,7 @@ gold_dashboard() {
 
     # Active network extensions count
     if [ "$_ACTIVE_EXT_COUNT" -gt 0 ]; then
-        box_line "$(printf '🌐  %d active extension(s) inspecting traffic' "$_ACTIVE_EXT_COUNT")"
+        box_line "$(printf '🌐  %d active system %s' "$_ACTIVE_EXT_COUNT" "$(_plural "$_ACTIVE_EXT_COUNT" extension extensions)")"
     fi
 
     box_empty
@@ -1628,44 +1632,74 @@ gold_mdm() {
     done <<< "$vendor_lines"
 
     box_empty
-    box_line "$(printf '%b%d vendor(s), %d background processes%b' "$D" "$unique_vendors" "$total" "$Z")"
+    box_line "$(printf '%b%d %s, %d background %s%b' "$D" "$unique_vendors" "$(_plural "$unique_vendors" vendor vendors)" "$total" "$(_plural "$total" process processes)" "$Z")"
     box_line "$(printf '%bThese run at every boot. Removal requires IT.%b' "$D" "$Z")"
     box_line "$(printf '%bUse --verbose for individual processes.%b' "$D" "$Z")"
     box_empty
     box_bottom
 }
 
+_ext_friendly() {
+    case "$1" in
+        com.microsoft.wdav.netext*)    printf 'Microsoft Defender' ;;
+        com.microsoft.wdav.epsext*)    printf 'Microsoft Defender' ;;
+        com.cisco.anyconnect*)         printf 'Cisco AnyConnect' ;;
+        com.crowdstrike.falcon*)       printf 'CrowdStrike Falcon' ;;
+        com.nordvpn*)                  printf 'NordVPN' ;;
+        ch.protonvpn*)                 printf 'ProtonVPN' ;;
+        *)                             printf '' ;;
+    esac
+}
+
 gold_network() {
     [ "$_ACTIVE_EXT_COUNT" -eq 0 ] && return
 
-    box_top "Active network extensions"
+    box_top "Active system extensions"
     box_empty
-    box_line "These extensions can inspect network traffic or monitor endpoints."
+    box_line "$(printf '%b⚠%b  These extensions can inspect network traffic,' "$Y" "$Z")"
+    box_line "   monitor endpoints, or observe system events."
+    box_line "   Review if you don't recognize them."
     box_empty
 
+    # Split into NE and ES lists
+    local ne_lines="" es_lines=""
     while IFS='|' read -r sec bundle translated; do
         [ -z "$bundle" ] && continue
-        local desc="inspects network traffic"
-        [ "$sec" = "endpoint" ] && desc="endpoint security"
-
-        local friendly=""
-        case "$bundle" in
-            com.microsoft.wdav.netext*)    friendly="Microsoft Defender" ;;
-            com.microsoft.wdav.epsext*)    friendly="Microsoft Defender" ;;
-            com.cisco.anyconnect*)         friendly="Cisco AnyConnect" ;;
-            com.crowdstrike.falcon*)       friendly="CrowdStrike Falcon" ;;
-            com.nordvpn*)                  friendly="NordVPN" ;;
-            ch.protonvpn*)                 friendly="ProtonVPN" ;;
-        esac
-
+        local friendly
+        friendly=$(_ext_friendly "$bundle")
+        local line
         if [ -n "$friendly" ]; then
-            box_line "$(printf '%b⚠%b  %-24s %b%s%b' "$Y" "$Z" "$friendly" "$D" "$bundle" "$Z")"
+            line="$(printf '%-24s %b%s%b' "$friendly" "$D" "$bundle" "$Z")"
         else
-            box_line "$(printf '%b⚠%b  %s' "$Y" "$Z" "$bundle")"
+            line="$bundle"
         fi
-        box_line "$(printf '   %b%s%b' "$D" "$desc" "$Z")"
-        box_empty
+        case "$sec" in
+            network)  ne_lines="${ne_lines}${line}
+" ;;
+            endpoint) es_lines="${es_lines}${line}
+" ;;
+        esac
     done <<< "$_ACTIVE_EXT_DATA"
+
+    # Render NE section
+    if [ -n "$ne_lines" ]; then
+        box_line "$(printf '%bNetwork extensions (NE)%b' "$B" "$Z")"
+        while IFS= read -r l; do
+            [ -z "$l" ] && continue
+            box_line "  $l"
+        done <<< "$ne_lines"
+        box_empty
+    fi
+
+    # Render ES section
+    if [ -n "$es_lines" ]; then
+        box_line "$(printf '%bEndpoint security (ES)%b' "$B" "$Z")"
+        while IFS= read -r l; do
+            [ -z "$l" ] && continue
+            box_line "  $l"
+        done <<< "$es_lines"
+        box_empty
+    fi
 
     local summary="${_ACTIVE_EXT_COUNT} active"
     [ "$_INACTIVE_EXT_COUNT" -gt 0 ] && summary="${summary} · ${_INACTIVE_EXT_COUNT} inactive (use --verbose)"
@@ -1678,20 +1712,36 @@ gold_network() {
 # Banner, usage, main
 # ══════════════════════════════════════════════════════════
 
+_macos_name() {
+    local name
+    name=$(awk -F'macOS ' '/SOFTWARE LICENSE AGREEMENT FOR macOS/{print $2; exit}' \
+        '/System/Library/CoreServices/Setup Assistant.app/Contents/Resources/en.lproj/OSXSoftwareLicense.rtf' 2>/dev/null)
+    # Strip trailing version number and whitespace
+    name="${name%%[0-9]*}"
+    name="${name%% }"
+    name="${name%%\\*}"
+    printf '%s' "$name"
+}
+
 print_banner() {
-    local ver host
+    local ver computer os_name
     ver=$(sw_vers -productVersion 2>/dev/null || printf 'unknown')
-    host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown')
+    computer=$(scutil --get ComputerName 2>/dev/null || hostname -s 2>/dev/null || printf 'unknown')
+    os_name=$(_macos_name)
 
     printf '\n%bprivdoc%b v%s\n' "$B" "$Z" "$VERSION"
     printf '%b──────────────────────────────────────%b\n' "$D" "$Z"
-    printf 'Host:    %s\n' "$host"
-    printf 'macOS:   %s\n' "$ver"
-    printf 'Date:    %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
-    if $HAS_FDA; then
-        printf 'FDA:     %byes%b\n' "$G" "$Z"
+    printf '%s\n' "$computer"
+    if [ -n "$os_name" ]; then
+        printf 'macOS %s %s\n' "$os_name" "$ver"
     else
-        printf 'FDA:     %bno%b (limited results)\n' "$R" "$Z"
+        printf 'macOS %s\n' "$ver"
+    fi
+    printf '%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+    if $HAS_FDA; then
+        printf 'Full Disk Access:  %byes%b (complete results)\n' "$G" "$Z"
+    else
+        printf 'Full Disk Access:  %bno%b (limited results)\n' "$R" "$Z"
     fi
 }
 

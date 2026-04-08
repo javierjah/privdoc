@@ -1,0 +1,148 @@
+^D
+[1mprivdoc[0m v0.3.0
+[2m──────────────────────────────────────[0m
+QXDR7459VM
+macOS Tahoe 26.3.1
+2026-04-09 01:32:44
+Full Disk Access:  [32myes[0m (complete results)
+
+[1m╭─ Your Mac right now — Privacy permissions ──────────[0m
+[1m│[0m
+[1m│[0m  🎤  Microphone            8 apps
+[1m│[0m  📷  Camera                6 apps
+[1m│[0m  🖥   Screen Recording      6 apps
+[1m│[0m  🔓  Full Disk Access     [31m 2 apps[0m
+[1m│[0m  ♿  Accessibility        [31m 2 apps[0m
+[1m│[0m  📶  Bluetooth             3 apps
+[1m│[0m  🖼   Photos                2 apps
+[1m│[0m  📁  Downloads Folder     12 apps
+[1m│[0m
+[1m│[0m  [31m⚠  8 suspicious apps[0m
+[1m│[0m  🏢  25 MDM agents (managed by employer)
+[1m│[0m  🌐  5 active system extensions
+[1m│[0m
+[1m│[0m  Location: [2mneeds sudo[0m · Analytics: [32moff[0m · Ads: [32moff[0m · Siri: [32moff[0m
+[1m│[0m
+[1m│[0m  [2m89 Apple internal entries hidden[0m
+[1m│[0m  [2m74 denied entries hidden[0m
+[1m│[0m  [2mRun with --verbose for full details[0m
+[1m│[0m
+[1m╰─────────────────────────────────────────────────────[0m
+
+[1m╭─ Suspicious apps ───────────────────────────────────[0m
+
+  [31m┌─ HIGH RISK ───────────────────────────────────────[0m
+  [1m│[0m  com.suofang.jcbqdy
+  [1m│[0m  Permissions:  Bluetooth, Camera, Photos
+  [1m│[0m  Last granted: 2025-07-09 13:33:20
+  [1m│[0m  Reason:       not found on disk; 3 sensitive permissions
+  [1m│[0m  
+  [1m│[0m  [2msqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \[0m
+  [1m│[0m  [2m  "DELETE FROM access WHERE client='com.suofang.jcbqdy'"[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [33m┌─ ELEVATED ────────────────────────────────────────[0m
+  [1m│[0m  com.microsoft.teams2
+  [1m│[0m  Permissions:  Camera, Microphone, Screen Recording
+  [1m│[0m  Last granted: 2025-06-24 16:42:52
+  [1m│[0m  Reason:       3 sensitive permissions
+  [1m│[0m  
+  [1m│[0m  [2mtccutil reset All com.microsoft.teams2[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [33m┌─ ELEVATED ────────────────────────────────────────[0m
+  [1m│[0m  org.mozilla.firefox
+  [1m│[0m  Permissions:  Camera, Microphone, Screen Recording
+  [1m│[0m  Last granted: 2025-07-29 21:33:07
+  [1m│[0m  Reason:       3 sensitive permissions
+  [1m│[0m  
+  [1m│[0m  [2mtccutil reset All org.mozilla.firefox[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [33m┌─ ELEVATED ────────────────────────────────────────[0m
+  [1m│[0m  us.zoom.xos
+  [1m│[0m  Permissions:  Camera, Microphone, Screen Recording
+  [1m│[0m  Last granted: 2022-10-12 16:31:40
+  [1m│[0m  Reason:       3 sensitive permissions
+  [1m│[0m  
+  [1m│[0m  [2mtccutil reset All us.zoom.xos[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [33m┌─ MODERATE ────────────────────────────────────────[0m
+  [1m│[0m  com.microsoft.teams
+  [1m│[0m  Permissions:  Microphone, Screen Recording
+  [1m│[0m  Last granted: 2023-08-08 15:58:03
+  [1m│[0m  Reason:       not found on disk
+  [1m│[0m  
+  [1m│[0m  [2msqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \[0m
+  [1m│[0m  [2m  "DELETE FROM access WHERE client='com.microsoft.teams'"[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [33m┌─ MODERATE ────────────────────────────────────────[0m
+  [1m│[0m  com.openai.atlas
+  [1m│[0m  Permissions:  Camera
+  [1m│[0m  Last granted: 2025-11-26 17:14:41
+  [1m│[0m  Reason:       not found on disk
+  [1m│[0m  
+  [1m│[0m  [2msqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \[0m
+  [1m│[0m  [2m  "DELETE FROM access WHERE client='com.openai.atlas'"[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [2m┌─ LOW ─────────────────────────────────────────────[0m
+  [1m│[0m  dev.kiro.desktop
+  [1m│[0m  Last granted: 2025-10-21 11:22:11
+  [1m│[0m  Reason:       not found on disk
+  [1m│[0m  
+  [1m│[0m  [2msqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \[0m
+  [1m│[0m  [2m  "DELETE FROM access WHERE client='dev.kiro.desktop'"[0m
+  [1m└───────────────────────────────────────────────────[0m
+
+  [2m┌─ LOW ─────────────────────────────────────────────[0m
+  [1m│[0m  org.secure-software.diskspace
+  [1m│[0m  Last granted: 2026-03-18 15:37:04
+  [1m│[0m  Reason:       not found on disk
+  [1m│[0m  
+  [1m│[0m  [2msqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \[0m
+  [1m│[0m  [2m  "DELETE FROM access WHERE client='org.secure-software.diskspace'"[0m
+  [1m└───────────────────────────────────────────────────[0m
+[1m╰─────────────────────────────────────────────────────[0m
+
+[1m╭─ Managed by employer ───────────────────────────────[0m
+[1m│[0m
+[1m│[0m  This Mac has corporate management software.
+[1m│[0m
+[1m│[0m  CrowdStrike Falcon           [2mendpoint security[0m
+[1m│[0m  Nudge                        [2mupdate enforcement[0m
+[1m│[0m  Munki                        [2msoftware deployment[0m (11)
+[1m│[0m  Microsoft Intune             [2mMDM enrollment[0m (2)
+[1m│[0m  Microsoft Defender           [2mendpoint security[0m (5)
+[1m│[0m  Qualys Cloud Agent           [2mvulnerability scanner[0m
+[1m│[0m  Cision                       [2mcorporate tooling[0m (2)
+[1m│[0m  Microsoft DLP                [2mdata loss prevention[0m
+[1m│[0m  PrinterLogic                 [2mprint management[0m
+[1m│[0m
+[1m│[0m  [2m9 vendors, 25 background processes[0m
+[1m│[0m  [2mThese run at every boot. Removal requires IT.[0m
+[1m│[0m  [2mUse --verbose for individual processes.[0m
+[1m│[0m
+[1m╰─────────────────────────────────────────────────────[0m
+
+[1m╭─ Active system extensions ──────────────────────────[0m
+[1m│[0m
+[1m│[0m  [33m⚠[0m  These extensions can inspect network traffic,
+[1m│[0m     monitor endpoints, or observe system events.
+[1m│[0m     Review if you don't recognize them.
+[1m│[0m
+[1m│[0m  [1mNetwork extensions (NE)[0m
+[1m│[0m    Cisco AnyConnect         [2mcom.cisco.anyconnect.macos.acsockext[0m
+[1m│[0m    Microsoft Defender       [2mcom.microsoft.wdav.netext[0m
+[1m│[0m
+[1m│[0m  [1mEndpoint security (ES)[0m
+[1m│[0m    Microsoft Defender       [2mcom.microsoft.wdav.epsext[0m
+[1m│[0m    CrowdStrike Falcon       [2mcom.crowdstrike.falcon.Agent[0m
+[1m│[0m    NordVPN                  [2mcom.nordvpn.macos.Shield[0m
+[1m│[0m
+[1m│[0m  [2m5 active · 2 inactive (use --verbose)[0m
+[1m│[0m
+[1m╰─────────────────────────────────────────────────────[0m
+

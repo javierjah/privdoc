@@ -1,0 +1,148 @@
+
+privdoc v0.3.0
+──────────────────────────────────────
+Host:    QXDR7459VM
+macOS:   26.3.1
+Date:    2026-04-09 01:06:37
+FDA:     yes
+
+╭─ At a glance ───────────────────────────────────────
+│
+│  🎤  Microphone            8 apps
+│  📷  Camera                6 apps
+│  🖥   Screen Recording      6 apps
+│  🔓  Full Disk Access      2 apps
+│  ♿  Accessibility         2 apps
+│  📶  Bluetooth             3 apps
+│  🖼   Photos                2 apps
+│  📁  Downloads Folder     12 apps
+│
+│  ⚠  8 suspicious apps
+│  🏢  25 MDM agents (managed by employer)
+│  🌐  5 active system extensions
+│
+│  Location: needs sudo · Analytics: off · Ads: off · Siri: off
+│
+│  89 Apple internal entries hidden
+│  74 denied entries hidden
+│  Run with --verbose for full details
+│
+╰─────────────────────────────────────────────────────
+
+╭─ Suspicious apps ───────────────────────────────────
+
+  ┌─ HIGH RISK ───────────────────────────────────────
+  │  com.suofang.jcbqdy
+  │  Permissions:  Bluetooth, Camera, Photos
+  │  Last granted: 2025-07-09 13:33:20
+  │  Reason:       not found on disk; 3 sensitive permissions
+  │  
+  │  sqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \
+  │    "DELETE FROM access WHERE client='com.suofang.jcbqdy'"
+  └───────────────────────────────────────────────────
+
+  ┌─ ELEVATED ────────────────────────────────────────
+  │  com.microsoft.teams2
+  │  Permissions:  Camera, Microphone, Screen Recording
+  │  Last granted: 2025-06-24 16:42:52
+  │  Reason:       3 sensitive permissions
+  │  
+  │  tccutil reset All com.microsoft.teams2
+  └───────────────────────────────────────────────────
+
+  ┌─ ELEVATED ────────────────────────────────────────
+  │  org.mozilla.firefox
+  │  Permissions:  Camera, Microphone, Screen Recording
+  │  Last granted: 2025-07-29 21:33:07
+  │  Reason:       3 sensitive permissions
+  │  
+  │  tccutil reset All org.mozilla.firefox
+  └───────────────────────────────────────────────────
+
+  ┌─ ELEVATED ────────────────────────────────────────
+  │  us.zoom.xos
+  │  Permissions:  Camera, Microphone, Screen Recording
+  │  Last granted: 2022-10-12 16:31:40
+  │  Reason:       3 sensitive permissions
+  │  
+  │  tccutil reset All us.zoom.xos
+  └───────────────────────────────────────────────────
+
+  ┌─ MODERATE ────────────────────────────────────────
+  │  com.microsoft.teams
+  │  Permissions:  Microphone, Screen Recording
+  │  Last granted: 2023-08-08 15:58:03
+  │  Reason:       not found on disk
+  │  
+  │  sqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \
+  │    "DELETE FROM access WHERE client='com.microsoft.teams'"
+  └───────────────────────────────────────────────────
+
+  ┌─ MODERATE ────────────────────────────────────────
+  │  com.openai.atlas
+  │  Permissions:  Camera
+  │  Last granted: 2025-11-26 17:14:41
+  │  Reason:       not found on disk
+  │  
+  │  sqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \
+  │    "DELETE FROM access WHERE client='com.openai.atlas'"
+  └───────────────────────────────────────────────────
+
+  ┌─ LOW ─────────────────────────────────────────────
+  │  dev.kiro.desktop
+  │  Last granted: 2025-10-21 11:22:11
+  │  Reason:       not found on disk
+  │  
+  │  sqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \
+  │    "DELETE FROM access WHERE client='dev.kiro.desktop'"
+  └───────────────────────────────────────────────────
+
+  ┌─ LOW ─────────────────────────────────────────────
+  │  org.secure-software.diskspace
+  │  Last granted: 2026-03-18 15:37:04
+  │  Reason:       not found on disk
+  │  
+  │  sqlite3 ~/Library/Application\ Support/com.apple.TCC/TCC.db \
+  │    "DELETE FROM access WHERE client='org.secure-software.diskspace'"
+  └───────────────────────────────────────────────────
+╰─────────────────────────────────────────────────────
+
+╭─ Managed by employer ───────────────────────────────
+│
+│  This Mac has corporate management software.
+│
+│  CrowdStrike Falcon           endpoint security
+│  Nudge                        update enforcement
+│  Munki                        software deployment (11)
+│  Microsoft Intune             MDM enrollment (2)
+│  Microsoft Defender           endpoint security (5)
+│  Qualys Cloud Agent           vulnerability scanner
+│  Cision                       corporate tooling (2)
+│  Microsoft DLP                data loss prevention
+│  PrinterLogic                 print management
+│
+│  9 vendors, 25 background processes
+│  These run at every boot. Removal requires IT.
+│  Use --verbose for individual processes.
+│
+╰─────────────────────────────────────────────────────
+
+╭─ Active system extensions ──────────────────────────
+│
+│  ⚠  These extensions can inspect network traffic,
+│     monitor endpoints, or observe system events.
+│     Review if you don't recognize them.
+│
+│  Network extensions (NE)
+│    Cisco AnyConnect         com.cisco.anyconnect.macos.acsockext
+│    Microsoft Defender       com.microsoft.wdav.netext
+│
+│  Endpoint security (ES)
+│    Microsoft Defender       com.microsoft.wdav.epsext
+│    CrowdStrike Falcon       com.crowdstrike.falcon.Agent
+│    NordVPN                  com.nordvpn.macos.Shield
+│
+│  5 active · 2 inactive (use --verbose)
+│
+╰─────────────────────────────────────────────────────
+
