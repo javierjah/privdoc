@@ -1,0 +1,1898 @@
+#!/usr/bin/env bash
+#
+# privdoc — macOS privacy audit tool
+# One command. Full transparency. You decide what your Mac is allowed to share.
+#
+# https://github.com/javierjah/privdoc
+# License: MIT
+
+VERSION="0.3.0"
+
+# ── Platform check ──────────────────────────────────────
+
+if [ "$(uname)" != "Darwin" ]; then
+    printf 'privdoc: macOS only\n' >&2
+    exit 1
+fi
+
+# ── Globals ─────────────────────────────────────────────
+
+OUTPUT_MODE="text"
+RUN_ALL=true
+RUN_TCC=false
+RUN_LOCATION=false
+RUN_ANALYTICS=false
+RUN_ADS=false
+RUN_SIRI=false
+RUN_AGENTS=false
+RUN_NETWORK=false
+HAS_FDA=false
+
+# v0.2 filters
+SHOW_DENIED=false
+SHOW_APPLE=false
+RAW_MODE=false
+DEBUG_CACHE=false
+DEBUG_CACHE_BID=""
+VERBOSE=false
+INTERACTIVE=false
+
+# Data stores
+_TCC_DATA=""
+_BUNDLE_CACHE=""
+_SUSPICIOUS=""
+_ACTIVE_EXT_DATA=""
+_ACTIVE_EXT_COUNT=0
+_INACTIVE_EXT_COUNT=0
+
+SYS_TCC="/Library/Application Support/com.apple.TCC/TCC.db"
+USR_TCC="$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+
+TCC_SQL="SELECT service, client, client_type, auth_value,
+CASE WHEN last_modified > 0 THEN datetime(last_modified, 'unixepoch', 'localtime') ELSE '' END,
+COALESCE(indirect_object_identifier, '')
+FROM access ORDER BY service, client;"
+
+# ── Colors ──────────────────────────────────────────────
+
+R="" G="" Y="" B="" D="" Z=""
+
+setup_colors() {
+    if [ "$OUTPUT_MODE" != "text" ]; then return; fi
+    if [ -t 1 ]; then
+        R=$'\033[31m' G=$'\033[32m' Y=$'\033[33m'
+        B=$'\033[1m'  D=$'\033[2m'  Z=$'\033[0m'
+    fi
+}
+
+# ── Print helpers ───────────────────────────────────────
+
+header()    { printf '\n%b──── %s ────%b\n\n' "$B" "$1" "$Z"; }
+subheader() { printf '  %b%s%b\n' "$B" "$1" "$Z"; }
+
+row() {
+    local label="$1" name="$2" extra="${3:-}"
+    local c="$Y"
+    case "$label" in
+        ALLOWED|ENABLED|ON|CONNECTED|true)      c="$G" ;;
+        DENIED|DISABLED|OFF|DISCONNECTED|false)  c="$R" ;;
+    esac
+    printf '    %-42s %b%-14s%b %s\n' "$name" "$c" "$label" "$Z" "$extra"
+}
+
+kv() {
+    local key="$1" val="$2" hint="${3:-y}"
+    local c="$Y"
+    case "$hint" in g) c="$G" ;; r) c="$R" ;; esac
+    printf '    %-35s %b%s%b\n' "$key" "$c" "$val" "$Z"
+}
+
+warn() { printf '  %b! %s%b\n' "$Y" "$1" "$Z"; }
+dim()  { printf '  %b%s%b\n' "$D" "$1" "$Z"; }
+
+# ── Box rendering (open boxes, no right border) ───────────
+
+BOX_W=50
+
+box_top() {
+    local title="$1"
+    local line
+    line=$(printf '%*s' "$BOX_W" '' | tr ' ' '─')
+    printf '\n%b╭─ %s %s%b\n' "$B" "$title" "${line:${#title}}" "$Z"
+}
+
+box_line() {
+    printf '%b│%b  %s\n' "$B" "$Z" "$1"
+}
+
+box_empty() {
+    printf '%b│%b\n' "$B" "$Z"
+}
+
+box_bottom() {
+    local line
+    line=$(printf '%*s' "$((BOX_W + 3))" '' | tr ' ' '─')
+    printf '%b╰%s%b\n' "$B" "$line" "$Z"
+}
+
+card_top() {
+    local title="$1" color="${2:-$B}"
+    local line
+    line=$(printf '%*s' "$((BOX_W - 2))" '' | tr ' ' '─')
+    printf '\n  %b┌─ %s %s%b\n' "$color" "$title" "${line:${#title}}" "$Z"
+}
+
+card_line() {
+    printf '  %b│%b  %s\n' "$B" "$Z" "$1"
+}
+
+card_bottom() {
+    local line
+    line=$(printf '%*s' "$((BOX_W + 1))" '' | tr ' ' '─')
+    printf '  %b└%s%b\n' "$B" "$line" "$Z"
+}
+
+# ── JSON helpers ────────────────────────────────────────
+
+jesc() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+jstr() { printf '"%s"' "$(jesc "$1")"; }
+
+jbool() {
+    case "${1:-}" in
+        1|true|YES) printf 'true' ;;
+        0|false|NO) printf 'false' ;;
+        *)          printf 'null' ;;
+    esac
+}
+
+# ── Defaults helpers ────────────────────────────────────
+
+read_bool() {
+    local val
+    if val=$(defaults read "$1" "$2" 2>/dev/null); then
+        case "$val" in
+            1|true|YES) printf 'true' ;;
+            0|false|NO) printf 'false' ;;
+            *)          printf '%s' "$val" ;;
+        esac
+    else
+        printf 'unset'
+    fi
+}
+
+bool_label() {
+    case "$1" in
+        true)       printf 'ENABLED' ;;
+        false)      printf 'DISABLED' ;;
+        needs_sudo) printf 'NEEDS SUDO' ;;
+        unset)      printf 'NOT SET' ;;
+        *)          printf '%s' "$1" ;;
+    esac
+}
+
+bool_hint() {
+    case "$1" in true) printf 'g' ;; false) printf 'r' ;; *) printf 'y' ;; esac
+}
+
+# ── TCC helpers ─────────────────────────────────────────
+
+tcc_service() {
+    case "$1" in
+        kTCCServiceAccessibility)                printf 'Accessibility' ;;
+        kTCCServiceAddressBook)                  printf 'Contacts' ;;
+        kTCCServiceAppleEvents)                  printf 'Automation' ;;
+        kTCCServiceBluetoothAlways)              printf 'Bluetooth' ;;
+        kTCCServiceCalendar)                     printf 'Calendar' ;;
+        kTCCServiceCamera)                       printf 'Camera' ;;
+        kTCCServiceContactsFull)                 printf 'Full Contacts' ;;
+        kTCCServiceContactsLimited)              printf 'Limited Contacts' ;;
+        kTCCServiceDeveloperTool)                printf 'Developer Tools' ;;
+        kTCCServiceEndpointSecurityClient)       printf 'Endpoint Security' ;;
+        kTCCServiceFocusStatus)                  printf 'Focus Status' ;;
+        kTCCServiceListenEvent)                  printf 'Input Monitoring' ;;
+        kTCCServiceLiverpool)                    printf 'Liverpool (iCloud)' ;;
+        kTCCServiceLocation*)                    printf 'Location' ;;
+        kTCCServiceMediaLibrary)                 printf 'Media Library' ;;
+        kTCCServiceMicrophone)                   printf 'Microphone' ;;
+        kTCCServiceMotion)                       printf 'Motion & Fitness' ;;
+        kTCCServicePhotos)                       printf 'Photos' ;;
+        kTCCServicePhotosAdd)                    printf 'Photos (Add Only)' ;;
+        kTCCServicePostEvent)                    printf 'Synthetic Input' ;;
+        kTCCServiceReminders)                    printf 'Reminders' ;;
+        kTCCServiceScreenCapture)                printf 'Screen Recording' ;;
+        kTCCServiceSpeechRecognition)            printf 'Speech Recognition' ;;
+        kTCCServiceSystemPolicyAllFiles)         printf 'Full Disk Access' ;;
+        kTCCServiceSystemPolicyAppBundles)       printf 'App Bundles' ;;
+        kTCCServiceSystemPolicyAppData)          printf 'App Data' ;;
+        kTCCServiceSystemPolicyDesktopFolder)    printf 'Desktop Folder' ;;
+        kTCCServiceSystemPolicyDocumentsFolder)  printf 'Documents Folder' ;;
+        kTCCServiceSystemPolicyDownloadsFolder)  printf 'Downloads Folder' ;;
+        kTCCServiceSystemPolicyNetworkVolumes)   printf 'Network Volumes' ;;
+        kTCCServiceSystemPolicyRemovableVolumes) printf 'Removable Volumes' ;;
+        kTCCServiceUbiquity)                     printf 'Ubiquity (iCloud)' ;;
+        kTCCServiceUserTracking)                 printf 'App Tracking' ;;
+        kTCCServiceWebBrowserPublicKeyCredential) printf 'Web Credentials' ;;
+        kTCCServiceFileProviderDomain)           printf 'File Provider' ;;
+        kTCCServiceFileProviderPresence)         printf 'File Provider Presence' ;;
+        *)                                        printf '%s' "${1#kTCCService}" ;;
+    esac
+}
+
+tcc_auth() {
+    case "$1" in
+        0) printf 'DENIED' ;;
+        2) printf 'ALLOWED' ;;
+        3) printf 'LIMITED' ;;
+        4|5) printf 'ALLOWED' ;;
+        *) printf 'UNKNOWN' ;;
+    esac
+}
+
+is_apple_internal_svc() {
+    case "$1" in
+        kTCCServiceLiverpool|kTCCServiceUbiquity) return 0 ;;
+        kTCCServiceFileProviderDomain|kTCCServiceFileProviderPresence) return 0 ;;
+        kTCCServiceSystemPolicyAppBundles|kTCCServiceSystemPolicyAppData) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_sensitive_svc() {
+    case "$1" in
+        kTCCServiceCamera|kTCCServiceMicrophone) return 0 ;;
+        kTCCServicePhotos|kTCCServicePhotosAdd) return 0 ;;
+        kTCCServiceBluetoothAlways) return 0 ;;
+        kTCCServiceAccessibility) return 0 ;;
+        kTCCServiceSystemPolicyAllFiles) return 0 ;;
+        kTCCServiceScreenCapture) return 0 ;;
+        kTCCServiceListenEvent) return 0 ;;
+        kTCCServiceEndpointSecurityClient) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ── Bundle ID cache ─────────────────────────────────────
+
+_extract_bid() {
+    local plist="$1"
+    plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null && return
+    # Fallback for corrupted/alternative format plists
+    local dir
+    dir=$(dirname "$plist")
+    defaults read "$dir/Info" CFBundleIdentifier 2>/dev/null
+}
+
+_CACHE_DIRS="/Applications
+$HOME/Applications
+/System/Applications
+/System/Library/CoreServices
+/Library/SystemExtensions"
+
+build_bundle_cache() {
+    _BUNDLE_CACHE=""
+    local plist bid
+
+    # Pass 1: find all Info.plist in bundle structures
+    while IFS= read -r d; do
+        [ -d "$d" ] || continue
+        while IFS= read -r plist; do
+            bid=$(_extract_bid "$plist") || continue
+            [ -n "$bid" ] && _BUNDLE_CACHE="${_BUNDLE_CACHE}${bid}
+"
+        done < <(find "$d" -maxdepth 6 -name 'Info.plist' -path '*/Contents/Info.plist' 2>/dev/null)
+    done <<< "$_CACHE_DIRS"
+
+    # Pass 2: mdfind catches apps in non-standard locations (Spotlight indexed)
+    local app_path
+    while IFS= read -r app_path; do
+        [ -z "$app_path" ] && continue
+        local p="$app_path/Contents/Info.plist"
+        [ -f "$p" ] || continue
+        bid=$(_extract_bid "$p") || continue
+        [ -n "$bid" ] && _BUNDLE_CACHE="${_BUNDLE_CACHE}${bid}
+"
+    done < <(mdfind "kMDItemContentTypeTree == 'com.apple.application-bundle'" 2>/dev/null)
+
+    # Deduplicate
+    _BUNDLE_CACHE=$(printf '%s' "$_BUNDLE_CACHE" | sort -u)
+}
+
+is_known_app() {
+    printf '%s' "$_BUNDLE_CACHE" | grep -qxF "$1"
+}
+
+debug_bundle_cache() {
+    build_bundle_cache
+
+    local total
+    total=$(printf '%s' "$_BUNDLE_CACHE" | grep -c '.' 2>/dev/null) || total=0
+
+    printf '\n%bBundle ID Cache Debug%b\n' "$B" "$Z"
+    printf '──────────────────────────────────────\n'
+
+    local d count
+    while IFS= read -r d; do
+        [ -d "$d" ] || continue
+        count=$(find "$d" -maxdepth 6 -name 'Info.plist' -path '*/Contents/Info.plist' 2>/dev/null | wc -l | tr -d ' ')
+        printf '  Scanned %-40s %s plists\n' "$d:" "$count"
+    done <<< "$_CACHE_DIRS"
+
+    local mdfind_count
+    mdfind_count=$(mdfind "kMDItemContentTypeTree == 'com.apple.application-bundle'" 2>/dev/null | wc -l | tr -d ' ')
+    printf '  Spotlight (mdfind):                            %s apps\n' "$mdfind_count"
+
+    printf '\n  Cache total: %b%d%b unique bundle IDs\n' "$B" "$total" "$Z"
+
+    # Specific bundle ID lookup
+    if [ -n "${1:-}" ]; then
+        local query="$1"
+        printf '\n  Lookup: %b%s%b\n' "$B" "$query" "$Z"
+        if is_known_app "$query"; then
+            printf '    Cache:     %b✓ found%b\n' "$G" "$Z"
+        else
+            printf '    Cache:     %b✗ not found%b\n' "$R" "$Z"
+        fi
+        local mdf_result
+        mdf_result=$(mdfind "kMDItemCFBundleIdentifier == '$query'" 2>/dev/null | head -1)
+        if [ -n "$mdf_result" ]; then
+            printf '    Spotlight:  %b✓%b %s\n' "$G" "$Z" "$mdf_result"
+        else
+            printf '    Spotlight:  %b✗ not indexed%b\n' "$R" "$Z"
+        fi
+        printf '    Verdict:    '
+        if is_known_app "$query"; then
+            printf 'App is installed\n'
+        else
+            printf 'App is NOT on this Mac (stale TCC entry)\n'
+        fi
+    else
+        # Show all TCC clients vs cache
+        if [ -n "$_TCC_DATA" ]; then
+            local clients
+            clients=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '
+                $4 >= 2 && $3 == 0 && $2 !~ /^com\.apple\./ { print $2 }
+            ' | sort -u)
+
+            printf '\n  Non-Apple TCC clients vs cache:\n'
+            while IFS= read -r c; do
+                [ -z "$c" ] && continue
+                if is_known_app "$c"; then
+                    printf '    %b✓%b %s\n' "$G" "$Z" "$c"
+                else
+                    printf '    %b✗%b %s  (not on disk)\n' "$R" "$Z" "$c"
+                fi
+            done <<< "$clients"
+        fi
+    fi
+
+    printf '\n'
+}
+
+# ── FDA check ───────────────────────────────────────────
+
+check_fda() {
+    if $HAS_FDA; then return 0; fi
+    if [ "$OUTPUT_MODE" = "json" ]; then return 1; fi
+    printf '\n%b  Full Disk Access not detected%b\n' "$R" "$Z"
+    printf '  Without it, only user-level data is visible.\n\n'
+    printf '  To grant FDA:\n'
+    printf '    1. System Settings > Privacy & Security > Full Disk Access\n'
+    printf '    2. Add your terminal app (Terminal, iTerm2, Ghostty, etc.)\n'
+    printf '    3. Restart terminal and run privdoc again\n\n'
+    printf '  %bContinuing with limited access...%b\n' "$D" "$Z"
+    return 1
+}
+
+# ══════════════════════════════════════════════════════════
+# Data loading
+# ══════════════════════════════════════════════════════════
+
+_tcc_query() {
+    [ -r "$1" ] && sqlite3 -separator '|' "$1" "$TCC_SQL" 2>/dev/null
+}
+
+_tcc_merged() {
+    {
+        [ -r "$SYS_TCC" ] && _tcc_query "$SYS_TCC" | sed 's/$/|system/'
+        [ -r "$USR_TCC" ] && _tcc_query "$USR_TCC" | sed 's/$/|user/'
+    } | sort -t'|' -k1,1 -k2,2
+}
+
+load_tcc_data() {
+    _TCC_DATA=$(_tcc_merged)
+}
+
+# ══════════════════════════════════════════════════════════
+# Suspicious apps detector
+# ══════════════════════════════════════════════════════════
+
+detect_suspicious() {
+    _SUSPICIOUS=""
+    [ -z "$_TCC_DATA" ] && return
+
+    # Unique non-Apple bundle ID clients with granted access
+    local clients
+    clients=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '
+        $4 >= 2 && $3 == 0 && $2 !~ /^com\.apple\./ { print $2 }
+    ' | sort -u)
+
+    [ -z "$clients" ] && return
+
+    while IFS= read -r client; do
+        [ -z "$client" ] && continue
+
+        # Skip paired Bluetooth peripherals (iPhones, headphones, etc.)
+        case "$client" in com.iphone.*) continue ;; esac
+
+        # Collect sensitive perms
+        local perms="" perm_count=0 last_mod="" all_svcs=""
+        while IFS='|' read -r svc cl ct auth mod indirect src; do
+            [ "$auth" -ge 2 ] 2>/dev/null || continue
+            all_svcs="${all_svcs:+$all_svcs,}${svc}"
+            if [ -n "$mod" ]; then
+                if [ -z "$last_mod" ] || [ "$mod" \> "$last_mod" ]; then
+                    last_mod="$mod"
+                fi
+            fi
+            if is_sensitive_svc "$svc"; then
+                perms="${perms:+$perms, }$(tcc_service "$svc")"
+                perm_count=$((perm_count + 1))
+            fi
+        done < <(printf '%s\n' "$_TCC_DATA" | grep -F "|${client}|")
+
+        # Check if on disk
+        local on_disk=true
+        is_known_app "$client" || on_disk=false
+
+        # Check weird bundle ID
+        local weird=false
+        local dots
+        dots=$(printf '%s' "$client" | tr -cd '.' | wc -c | tr -d ' ')
+        [ "$dots" -lt 2 ] && weird=true
+        local seg1
+        seg1=$(printf '%s' "$client" | cut -d'.' -f1)
+        case "$seg1" in
+            com|org|net|io|app|dev|me|co|edu|gov|us|uk|de|fr|ch|jp|au|eu) ;;
+            *) weird=true ;;
+        esac
+
+        # Build reasons
+        local reasons=""
+        $on_disk  || reasons="${reasons:+$reasons; }not found on disk"
+        $weird    && reasons="${reasons:+$reasons; }unusual bundle ID"
+        [ "$perm_count" -ge 3 ] && reasons="${reasons:+$reasons; }${perm_count} sensitive permissions"
+
+        if [ -n "$reasons" ]; then
+            # Severity score: higher = worse
+            local score=1
+            ! $on_disk && [ "$perm_count" -ge 3 ] && score=4
+            [ "$score" -lt 4 ] && [ "$perm_count" -ge 3 ] && score=3
+            [ "$score" -lt 3 ] && ! $on_disk && [ "$perm_count" -ge 1 ] && score=2
+
+            _SUSPICIOUS="${_SUSPICIOUS}${score}|${client}|${perms:-none}|${last_mod:-unknown}|${reasons}
+"
+        fi
+    done <<< "$clients"
+
+    # Sort by severity (descending)
+    _SUSPICIOUS=$(printf '%s' "$_SUSPICIOUS" | sort -t'|' -k1,1rn)
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Summary
+# ══════════════════════════════════════════════════════════
+
+audit_summary() {
+    [ -z "$_TCC_DATA" ] && return
+
+    header "SUMMARY"
+
+    # Count ALLOWED per key category (excluding Apple)
+    local svc_list="kTCCServiceMicrophone kTCCServiceCamera kTCCServiceScreenCapture kTCCServiceSystemPolicyAllFiles kTCCServiceAccessibility kTCCServiceListenEvent kTCCServiceBluetoothAlways kTCCServiceAddressBook kTCCServicePhotos kTCCServiceSystemPolicyDownloadsFolder"
+
+    local svc count sname has_any=false
+    for svc in $svc_list; do
+        count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' -v s="$svc" '
+            $1 == s && $4 >= 2 && $2 !~ /^com\.apple\./ { n++ } END { print n+0 }
+        ')
+        [ "$count" -eq 0 ] && continue
+        has_any=true
+        sname=$(tcc_service "$svc")
+        printf '    %-25s %b%d apps allowed%b\n' "$sname" "$G" "$count" "$Z"
+    done
+
+    $has_any || dim "No granted permissions found"
+
+    # Apple hidden count with breakdown
+    if ! $SHOW_APPLE; then
+        local apple_breakdown
+        apple_breakdown=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '
+            $4 >= 2 && ($1 ~ /Liverpool|Ubiquity|FileProviderDomain|FileProviderPresence|SystemPolicyAppBundles|SystemPolicyAppData/ || $2 ~ /^com\.apple\./) {
+                total++
+                if ($1 ~ /Liverpool/) cats["Liverpool (iCloud)"]++
+                else if ($1 ~ /Ubiquity/) cats["Ubiquity (iCloud)"]++
+                else if ($1 ~ /FileProvider/) cats["FileProvider"]++
+                else if ($1 ~ /SystemPolicyAppBundles|SystemPolicyAppData/) cats["App Bundles/Data"]++
+                else cats["com.apple.*"]++
+            }
+            END {
+                printf "%d", total
+                n = 0
+                for (c in cats) {
+                    if (n++ == 0) printf "|"
+                    else printf " · "
+                    printf "%s (%d)", c, cats[c]
+                }
+            }
+        ')
+        local apple_count="${apple_breakdown%%|*}"
+        local apple_detail="${apple_breakdown#*|}"
+        if [ "$apple_count" -gt 0 ]; then
+            printf '\n'
+            if [ "$apple_detail" != "$apple_count" ]; then
+                dim "$apple_count Apple internal entries hidden: $apple_detail"
+            else
+                dim "$apple_count Apple internal entries hidden"
+            fi
+            dim "[--include-apple to show]"
+        fi
+    fi
+
+    # Denied hidden count
+    if ! $SHOW_DENIED; then
+        local denied_count
+        denied_count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '$4 < 2 { n++ } END { print n+0 }')
+        [ "$denied_count" -gt 0 ] && dim "$denied_count denied entries hidden [--all to show]"
+    fi
+
+    # Suspicious count
+    if [ -n "$_SUSPICIOUS" ]; then
+        local susp_count
+        susp_count=$(printf '%s' "$_SUSPICIOUS" | grep -c '|' 2>/dev/null) || susp_count=0
+        printf '\n    %b! %d suspicious app(s) detected (see below)%b\n' "$R" "$susp_count" "$Z"
+    fi
+}
+
+_summary_json() {
+    [ -z "$_TCC_DATA" ] && { printf '{}'; return; }
+
+    printf '{'
+    local sep=""
+
+    local svc_list="kTCCServiceMicrophone kTCCServiceCamera kTCCServiceScreenCapture kTCCServiceSystemPolicyAllFiles kTCCServiceAccessibility kTCCServiceListenEvent kTCCServiceBluetoothAlways kTCCServiceAddressBook kTCCServicePhotos kTCCServiceSystemPolicyDownloadsFolder"
+
+    local svc count sname
+    for svc in $svc_list; do
+        count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' -v s="$svc" '
+            $1 == s && $4 >= 2 && $2 !~ /^com\.apple\./ { n++ } END { print n+0 }
+        ')
+        [ "$count" -eq 0 ] && continue
+        sname=$(tcc_service "$svc")
+        printf '%s%s:%d' "$sep" "$(jstr "$sname")" "$count"
+        sep=","
+    done
+
+    local apple_count
+    apple_count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '
+        $4 >= 2 && ($1 ~ /Liverpool|Ubiquity|FileProviderDomain|FileProviderPresence|SystemPolicyAppBundles|SystemPolicyAppData/ || $2 ~ /^com\.apple\./) { n++ }
+        END { print n+0 }
+    ')
+    printf '%s"apple_internal_hidden":%d' "$sep" "$apple_count"
+
+    local susp_count=0
+    [ -n "$_SUSPICIOUS" ] && susp_count=$(printf '%s' "$_SUSPICIOUS" | grep -c '|' 2>/dev/null) || true
+    printf ',"suspicious_count":%d' "$susp_count"
+
+    printf '}'
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Suspicious apps
+# ══════════════════════════════════════════════════════════
+
+_severity_label() {
+    case "$1" in
+        4) printf '%b⚠ HIGH RISK%b'   "$R" "$Z" ;;
+        3) printf '%b⚠ ELEVATED%b'    "$Y" "$Z" ;;
+        2) printf '%b⚠ MODERATE%b'    "$Y" "$Z" ;;
+        *) printf '%b· LOW%b'         "$D" "$Z" ;;
+    esac
+}
+
+audit_suspicious() {
+    [ -z "$_SUSPICIOUS" ] && return
+
+    header "SUSPICIOUS APPS"
+
+    while IFS='|' read -r score client perms last_mod reasons; do
+        [ -z "$client" ] && continue
+        printf '  %b%-50s%b  ' "$R" "$client" "$Z"
+        _severity_label "$score"
+        printf '\n'
+        [ "$perms" != "none" ] && printf '    Permissions:  %s\n' "$perms"
+        printf '    Last granted: %s\n' "$last_mod"
+        printf '    Reason:       %s\n' "$reasons"
+        # tccutil fails on uninstalled apps — use sqlite for stale entries
+        if printf '%s' "$reasons" | grep -qF 'not found on disk'; then
+            printf "    Clean up:     %bsqlite3 ~/Library/Application\\ Support/com.apple.TCC/TCC.db \"DELETE FROM access WHERE client='%s'\"%b\n" "$D" "$client" "$Z"
+        else
+            printf '    Revoke:       %btccutil reset All %s%b\n' "$D" "$client" "$Z"
+        fi
+        printf '\n'
+    done <<< "$_SUSPICIOUS"
+}
+
+_suspicious_json() {
+    local first=1
+    while IFS='|' read -r score client perms last_mod reasons; do
+        [ -z "$client" ] && continue
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        local revoke_cmd
+        if printf '%s' "$reasons" | grep -qF 'not found on disk'; then
+            revoke_cmd="sqlite3 ~/Library/Application\\ Support/com.apple.TCC/TCC.db \"DELETE FROM access WHERE client='$client'\""
+        else
+            revoke_cmd="tccutil reset All $client"
+        fi
+        printf '{"app":%s,"severity":%d,"permissions":%s,"last_granted":%s,"reasons":%s,"revoke_command":%s}' \
+            "$(jstr "$client")" "$score" "$(jstr "$perms")" "$(jstr "$last_mod")" \
+            "$(jstr "$reasons")" "$(jstr "$revoke_cmd")"
+    done <<< "$_SUSPICIOUS"
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: TCC
+# ══════════════════════════════════════════════════════════
+
+audit_tcc() {
+    if [ "$OUTPUT_MODE" = "json" ]; then _tcc_json; return; fi
+
+    header "TCC PERMISSIONS"
+
+    if [ -z "$_TCC_DATA" ]; then
+        warn "Cannot read TCC databases. Grant Full Disk Access."
+        return
+    fi
+
+    local prev="" shown=0
+    while IFS='|' read -r svc client ctype auth modified indirect source; do
+        [ -z "$svc" ] && continue
+
+        # v0.2 filters (skip in raw mode)
+        if ! $RAW_MODE; then
+            # Filter DENIED unless --all
+            if ! $SHOW_DENIED && [ "$auth" -lt 2 ] 2>/dev/null; then continue; fi
+
+            # Filter Apple-internal categories unless --include-apple
+            if ! $SHOW_APPLE && is_apple_internal_svc "$svc"; then continue; fi
+
+            # Filter com.apple.* clients unless --include-apple
+            if ! $SHOW_APPLE; then
+                case "$client" in com.apple.*) continue ;; esac
+            fi
+        fi
+
+        local sname
+        sname=$(tcc_service "$svc")
+        if [ "$svc" != "$prev" ]; then
+            [ -n "$prev" ] && printf '\n'
+            subheader "$sname"
+            prev="$svc"
+        fi
+        local name="$client"
+        [ "$ctype" = "1" ] && name="${client##*/}"
+        # Show automation target
+        if [ "$svc" = "kTCCServiceAppleEvents" ] && [ -n "$indirect" ]; then
+            name="${client} → ${indirect}"
+        fi
+        local extra="${modified:-}"
+        [ "$source" = "system" ] && extra="${extra:+$extra  }${D}(system)${Z}"
+        row "$(tcc_auth "$auth")" "$name" "$extra"
+        shown=$((shown + 1))
+    done < <(printf '%s\n' "$_TCC_DATA")
+
+    [ "$shown" -eq 0 ] && dim "No entries to show with current filters"
+}
+
+_tcc_json() {
+    # JSON always outputs full unfiltered data
+    local first=1
+    while IFS='|' read -r svc client ctype auth modified indirect source; do
+        [ -z "$svc" ] && continue
+        [ "$first" -eq 0 ] && printf ','
+        first=0
+        local sname alabel
+        sname=$(tcc_service "$svc")
+        alabel=$(tcc_auth "$auth")
+        printf '{"service":%s,"service_id":%s,"app":%s,"access":%s,' \
+            "$(jstr "$sname")" "$(jstr "$svc")" "$(jstr "$client")" "$(jstr "$alabel")"
+        if [ -n "$modified" ]; then
+            printf '"modified":%s,' "$(jstr "$modified")"
+        else
+            printf '"modified":null,'
+        fi
+        if [ -n "$indirect" ]; then
+            printf '"indirect_target":%s,' "$(jstr "$indirect")"
+        fi
+        printf '"source":%s}' "$(jstr "$source")"
+    done < <(printf '%s\n' "$_TCC_DATA")
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Location
+# ══════════════════════════════════════════════════════════
+
+_location_enabled() {
+    local locationd_dir="/var/db/locationd/Library/Preferences/ByHost"
+
+    # Try reading location plist directly (works with FDA + sudo)
+    if [ -d "$locationd_dir" ] 2>/dev/null; then
+        local plist
+        for plist in "$locationd_dir"/com.apple.locationd.*.plist; do
+            [ -r "$plist" ] || continue
+            local val
+            if val=$(/usr/libexec/PlistBuddy -c "Print :LocationServicesEnabled" "$plist" 2>/dev/null); then
+                case "$val" in true|1) printf 'true' ;; *) printf 'false' ;; esac
+                return
+            fi
+            break
+        done
+    fi
+
+    # The directory exists but requires elevated access
+    if [ -e "/var/db/locationd" ]; then
+        printf 'needs_sudo'
+        return
+    fi
+
+    printf 'unset'
+}
+
+audit_location() {
+    if [ "$OUTPUT_MODE" = "json" ]; then _location_json; return; fi
+
+    header "LOCATION SERVICES"
+
+    local enabled
+    enabled=$(_location_enabled)
+    kv "Location Services" "$(bool_label "$enabled")" "$(bool_hint "$enabled")"
+    printf '\n'
+
+    if ! $RUN_ALL; then
+        subheader "Apps with Location Access"
+        local count=0
+        while IFS='|' read -r svc client ctype auth modified indirect source; do
+            [ -z "$svc" ] && continue
+            case "$svc" in *Location*) ;; *) continue ;; esac
+            [ "$auth" -ge 2 ] 2>/dev/null || continue
+            local name="$client"
+            [ "$ctype" = "1" ] && name="${client##*/}"
+            row "$(tcc_auth "$auth")" "$name" "${modified:-}"
+            count=$((count + 1))
+        done < <(printf '%s\n' "$_TCC_DATA")
+        [ "$count" -eq 0 ] && dim "(none found or TCC not readable)"
+        printf '\n'
+    fi
+
+    subheader "System Services"
+    dim "System services settings require elevated access to read."
+    dim "Check: System Settings > Privacy & Security > Location Services > System Services"
+}
+
+_location_json() {
+    local enabled
+    enabled=$(_location_enabled)
+    printf '{"enabled":%s}' "$(jbool "$enabled")"
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Analytics
+# ══════════════════════════════════════════════════════════
+
+audit_analytics() {
+    local diag="/Library/Application Support/CrashReporter/DiagnosticMessagesHistory"
+    local mac_ana share_dev improve_siri
+
+    mac_ana=$(read_bool "$diag" "AutoSubmit")
+    share_dev=$(read_bool "$diag" "ThirdPartyDataSubmit")
+    improve_siri=$(read_bool "com.apple.assistant.support" "Siri Data Sharing Opt-In Status")
+    case "$improve_siri" in 2) improve_siri="true" ;; 0) improve_siri="false" ;; esac
+
+    if [ "$OUTPUT_MODE" = "json" ]; then
+        printf '{"mac_analytics":%s,"share_with_developers":%s,"improve_siri":%s}' \
+            "$(jbool "$mac_ana")" "$(jbool "$share_dev")" "$(jbool "$improve_siri")"
+        return
+    fi
+
+    header "ANALYTICS & DIAGNOSTICS"
+    kv "Share Mac Analytics"       "$(bool_label "$mac_ana")"       "$(bool_hint "$mac_ana")"
+    kv "Share with App Developers" "$(bool_label "$share_dev")"     "$(bool_hint "$share_dev")"
+    kv "Improve Siri & Dictation"  "$(bool_label "$improve_siri")"  "$(bool_hint "$improve_siri")"
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Ads
+# ══════════════════════════════════════════════════════════
+
+audit_ads() {
+    local personalized ad_id
+    personalized=$(read_bool "com.apple.AdLib" "allowApplePersonalizedAdvertising")
+    ad_id=$(defaults read com.apple.AdLib adId 2>/dev/null) || ad_id=""
+
+    if [ "$OUTPUT_MODE" = "json" ]; then
+        printf '{"personalized_ads":%s,"ad_identifier":%s}' \
+            "$(jbool "$personalized")" \
+            "$(if [ -n "$ad_id" ]; then jstr "$ad_id"; else printf 'null'; fi)"
+        return
+    fi
+
+    header "APPLE ADVERTISING"
+    kv "Personalized Ads" "$(bool_label "$personalized")" "$(bool_hint "$personalized")"
+    if [ -n "$ad_id" ]; then
+        kv "Ad Identifier" "$ad_id"
+    else
+        kv "Ad Identifier" "NOT SET" "y"
+    fi
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Siri
+# ══════════════════════════════════════════════════════════
+
+audit_siri() {
+    local siri_on dictation_on data_sharing
+    siri_on=$(read_bool "com.apple.assistant.support" "Assistant Enabled")
+
+    dictation_on=$(read_bool "com.apple.speech.recognition.AppleSpeechRecognition.prefs" "DictationIMMEnabled")
+    [ "$dictation_on" = "unset" ] && \
+        dictation_on=$(read_bool "com.apple.assistant.support" "Dictation Enabled")
+
+    data_sharing=$(read_bool "com.apple.assistant.support" "Siri Data Sharing Opt-In Status")
+    case "$data_sharing" in 2) data_sharing="true" ;; 0) data_sharing="false" ;; esac
+
+    if [ "$OUTPUT_MODE" = "json" ]; then
+        printf '{"siri_enabled":%s,"dictation_enabled":%s,"data_sharing_opt_in":%s}' \
+            "$(jbool "$siri_on")" "$(jbool "$dictation_on")" "$(jbool "$data_sharing")"
+        return
+    fi
+
+    header "SIRI & DICTATION"
+    kv "Siri"                      "$(bool_label "$siri_on")"       "$(bool_hint "$siri_on")"
+    kv "Dictation"                 "$(bool_label "$dictation_on")"  "$(bool_hint "$dictation_on")"
+    kv "Improve Siri & Dictation"  "$(bool_label "$data_sharing")"  "$(bool_hint "$data_sharing")"
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Launch Agents
+# ══════════════════════════════════════════════════════════
+
+_agent_category() {
+    local label="$1"
+    case "$label" in
+        # MDM / Employer-managed / Security
+        *intune*|*jamf*|*mosyle*|*kandji*|*addigy*|*filewave*) printf 'mdm' ;;
+        com.crowdstrike.*|com.qualys.*|com.printerlogic.*) printf 'mdm' ;;
+        com.googlecode.munki*|com.github.macadmins*) printf 'mdm' ;;
+        com.cision.*|com.microsoft.intune*) printf 'mdm' ;;
+        com.microsoft.wdav*|com.microsoft.fresno*|com.microsoft.dlp*) printf 'mdm' ;;
+        # VPN / Network
+        *nordvpn*|*openvpn*|*protonvpn*|*wireguard*) printf 'vpn' ;;
+        *cisco.anyconnect*|*cisco.secureclient*) printf 'vpn' ;;
+        *cloudflare*1dot1*|*cloudflare*warp*) printf 'vpn' ;;
+        # Auto-updaters
+        *GoogleUpdater*|*keystone*|*google.updater*) printf 'updater' ;;
+        *microsoft.autoupdate*|*microsoft.update*|*Microsoft*Update*) printf 'updater' ;;
+        *EdgeUpdater*|*OneDrive*Updater*|*OneDriveStandalone*) printf 'updater' ;;
+        *.update-helper|*Sparkle*|*sparkle*) printf 'updater' ;;
+        # Dev tools
+        homebrew.mxcl.*|com.docker.*|com.github.facebook.watchman*) printf 'dev' ;;
+        *dnsmasq*|*postgresql*|*redis*|*nginx*|*mysql*|*mongo*) printf 'dev' ;;
+        ai.openclaw.*) printf 'dev' ;;
+        # Other
+        *) printf 'other' ;;
+    esac
+}
+
+_agent_category_header() {
+    case "$1" in
+        mdm)     printf '  %bManaged by employer (MDM)%b\n' "$R" "$Z" ;;
+        vpn)     printf '  %bVPN / Network%b\n' "$Y" "$Z" ;;
+        updater) printf '  %bAuto-updaters%b\n' "$Y" "$Z" ;;
+        dev)     printf '  %bDev tools%b\n' "$G" "$Z" ;;
+        other)   printf '  %bOther%b\n' "$D" "$Z" ;;
+    esac
+}
+
+# Collect all agents from a directory into _AGENTS_RAW
+_AGENTS_RAW=""
+
+_collect_agents() {
+    local dir="$1" scope="$2"
+    [ -d "$dir" ] || return
+
+    local plist
+    for plist in "$dir"/*.plist; do
+        [ -f "$plist" ] || continue
+        [ -r "$plist" ] || continue
+
+        local label program ral
+        label=$(/usr/libexec/PlistBuddy -c "Print :Label" "$plist" 2>/dev/null) || \
+            label="$(basename "$plist" .plist)"
+        program=$(/usr/libexec/PlistBuddy -c "Print :Program" "$plist" 2>/dev/null) || \
+            program=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$plist" 2>/dev/null) || \
+            program="-"
+        ral=$(/usr/libexec/PlistBuddy -c "Print :RunAtLoad" "$plist" 2>/dev/null) || ral="false"
+
+        local cat
+        cat=$(_agent_category "$label")
+
+        _AGENTS_RAW="${_AGENTS_RAW}${cat}|${label}|${program##*/}|${ral}|${scope}
+"
+    done
+}
+
+load_agents() {
+    _AGENTS_RAW=""
+    _collect_agents "$HOME/Library/LaunchAgents" "user"
+    _collect_agents "/Library/LaunchAgents" "global"
+    _collect_agents "/Library/LaunchDaemons" "daemon"
+}
+
+_LA_FIRST=1
+
+_scan_agents_json() {
+    local dir="$1" scope="$2"
+    [ -d "$dir" ] || return
+
+    local plist
+    for plist in "$dir"/*.plist; do
+        [ -f "$plist" ] || continue
+        [ -r "$plist" ] || continue
+
+        local label program ral
+        label=$(/usr/libexec/PlistBuddy -c "Print :Label" "$plist" 2>/dev/null) || \
+            label="$(basename "$plist" .plist)"
+        program=$(/usr/libexec/PlistBuddy -c "Print :Program" "$plist" 2>/dev/null) || \
+            program=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$plist" 2>/dev/null) || \
+            program=""
+        ral=$(/usr/libexec/PlistBuddy -c "Print :RunAtLoad" "$plist" 2>/dev/null) || ral="false"
+
+        local cat
+        cat=$(_agent_category "$label")
+
+        [ "$_LA_FIRST" -eq 0 ] && printf ','
+        _LA_FIRST=0
+
+        printf '{"label":%s,"program":%s,"run_at_load":%s,"scope":%s,"category":%s}' \
+            "$(jstr "$label")" \
+            "$(if [ -n "$program" ]; then jstr "$program"; else printf 'null'; fi)" \
+            "$(jbool "$ral")" \
+            "$(jstr "$scope")" \
+            "$(jstr "$cat")"
+    done
+}
+
+audit_launch_agents() {
+    if [ "$OUTPUT_MODE" = "json" ]; then
+        _LA_FIRST=1
+        _scan_agents_json "$HOME/Library/LaunchAgents" "user"
+        _scan_agents_json "/Library/LaunchAgents" "global_agent"
+        _scan_agents_json "/Library/LaunchDaemons" "global_daemon"
+        return
+    fi
+
+    header "LAUNCH AGENTS & DAEMONS"
+
+    # _AGENTS_RAW already populated by load_agents() in main
+
+    if [ -z "$_AGENTS_RAW" ]; then
+        dim "(none found)"
+        return
+    fi
+
+    local cat prev_cat=""
+    for cat in mdm vpn updater dev other; do
+        local entries
+        entries=$(printf '%s' "$_AGENTS_RAW" | grep "^${cat}|" 2>/dev/null) || continue
+        [ -z "$entries" ] && continue
+
+        [ -n "$prev_cat" ] && printf '\n'
+        _agent_category_header "$cat"
+        prev_cat="$cat"
+
+        # Check for duplicate labels to decide whether to show scope
+        local dup_labels
+        dup_labels=$(printf '%s\n' "$entries" | awk -F'|' '{print $2}' | sort | uniq -d)
+
+        while IFS='|' read -r _c label program ral scope; do
+            [ -z "$label" ] && continue
+            local ral_tag="" scope_tag=""
+            [ "$ral" = "true" ] && ral_tag="RunAtLoad"
+            # Show scope when label appears in multiple directories
+            if printf '%s' "$dup_labels" | grep -qxF "$label"; then
+                case "$scope" in
+                    user)   scope_tag=" ${D}(user agent)${Z}" ;;
+                    global) scope_tag=" ${D}(system agent)${Z}" ;;
+                    daemon) scope_tag=" ${D}(system daemon)${Z}" ;;
+                esac
+            fi
+            printf '    %-42s %-28s %s%b\n' "$label" "$program" "$ral_tag" "$scope_tag"
+        done <<< "$entries"
+    done
+    printf '\n'
+}
+
+# ══════════════════════════════════════════════════════════
+# Module: Network Extensions
+# ══════════════════════════════════════════════════════════
+
+_parse_vpn_text() {
+    local nc_output count=0
+    if nc_output=$(scutil --nc list 2>/dev/null); then
+        while IFS= read -r line; do
+            case "$line" in Available*|"") continue ;; esac
+            local name status provider
+            name=$(printf '%s' "$line" | sed -n 's/.*"\(.*\)".*/\1/p')
+            [ -z "$name" ] && continue
+            status=$(printf '%s' "$line" | sed -n 's/^[* ]*(\([^)]*\)).*/\1/p')
+            provider=$(printf '%s' "$line" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+            row "${status:-UNKNOWN}" "$name" "${provider:-}"
+            count=$((count + 1))
+        done <<< "$nc_output"
+    fi
+    [ "$count" -eq 0 ] && dim "(none)"
+}
+
+_translate_sysext_state() {
+    case "$1" in
+        "activated enabled")  printf 'installed, ACTIVE' ;;
+        "activated disabled") printf 'installed, inactive' ;;
+        *)                    printf '%s' "$1" ;;
+    esac
+}
+
+_parse_sysext_text() {
+    local ext_output
+    ext_output=$(systemextensionsctl list 2>/dev/null) || { dim "(none detected)"; return; }
+
+    local active_exts="" inactive_exts="" section=""
+    while IFS= read -r line; do
+        case "$line" in
+            *network_extension*)    section="network"; continue ;;
+            *endpoint_security*)    section="endpoint"; continue ;;
+            ---*)                   section=""; continue ;;
+            enabled*active*teamID*) continue ;;  # header row
+        esac
+        [ -z "$section" ] && continue
+
+        local bundle state name
+        bundle=$(printf '%s' "$line" | grep -oE '[a-zA-Z0-9]+(\.[a-zA-Z0-9_-]+){2,}' | head -1)
+        state=$(printf '%s' "$line" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+        name=$(printf '%s' "$line" | sed -n 's/.*)\t\(.*\)\t.*/\1/p')
+        [ -z "$bundle" ] && continue
+
+        local translated
+        translated=$(_translate_sysext_state "$state")
+        local entry="${section}|${bundle}|${translated}|${name}"
+
+        case "$state" in
+            *enabled*) active_exts="${active_exts}${entry}
+" ;;
+            *) inactive_exts="${inactive_exts}${entry}
+" ;;
+        esac
+    done <<< "$ext_output"
+
+    local count=0
+
+    # Active extensions first
+    if [ -n "$active_exts" ]; then
+        while IFS='|' read -r sec bun trans nm; do
+            [ -z "$bun" ] && continue
+            local warning=""
+            [ "$sec" = "network" ] && warning="  ${Y}inspects network traffic${Z}"
+            [ "$sec" = "endpoint" ] && warning="  ${Y}endpoint security${Z}"
+            printf '    %-42s %b%-20s%b%b\n' "$bun" "$R" "$trans" "$Z" "$warning"
+            count=$((count + 1))
+        done <<< "$active_exts"
+    fi
+
+    # Inactive extensions
+    if [ -n "$inactive_exts" ]; then
+        while IFS='|' read -r sec bun trans nm; do
+            [ -z "$bun" ] && continue
+            printf '    %-42s %b%s%b\n' "$bun" "$D" "$trans" "$Z"
+            count=$((count + 1))
+        done <<< "$inactive_exts"
+    fi
+
+    [ "$count" -eq 0 ] && dim "(none detected)"
+}
+
+load_network_extensions() {
+    _ACTIVE_EXT_DATA=""
+    _ACTIVE_EXT_COUNT=0
+    _INACTIVE_EXT_COUNT=0
+
+    local ext_output
+    ext_output=$(systemextensionsctl list 2>/dev/null) || return
+
+    local section=""
+    while IFS= read -r line; do
+        case "$line" in
+            *network_extension*)    section="network"; continue ;;
+            *endpoint_security*)    section="endpoint"; continue ;;
+            ---*)                   section=""; continue ;;
+            enabled*active*teamID*) continue ;;
+        esac
+        [ -z "$section" ] && continue
+
+        local bundle state
+        bundle=$(printf '%s' "$line" | grep -oE '[a-zA-Z0-9]+(\.[a-zA-Z0-9_-]+){2,}' | head -1)
+        state=$(printf '%s' "$line" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+        [ -z "$bundle" ] && continue
+
+        case "$state" in
+            *enabled*)
+                _ACTIVE_EXT_DATA="${_ACTIVE_EXT_DATA}${section}|${bundle}|$(_translate_sysext_state "$state")
+"
+                _ACTIVE_EXT_COUNT=$((_ACTIVE_EXT_COUNT + 1)) ;;
+            *)
+                _INACTIVE_EXT_COUNT=$((_INACTIVE_EXT_COUNT + 1)) ;;
+        esac
+    done <<< "$ext_output"
+}
+
+audit_network_extensions() {
+    if [ "$OUTPUT_MODE" = "json" ]; then _network_json; return; fi
+
+    header "NETWORK EXTENSIONS"
+
+    subheader "VPN Configurations"
+    _parse_vpn_text
+    printf '\n'
+
+    subheader "System Extensions"
+    _parse_sysext_text
+}
+
+_network_json() {
+    printf '{"vpn":['
+
+    local first=1 nc_output
+    if nc_output=$(scutil --nc list 2>/dev/null); then
+        while IFS= read -r line; do
+            case "$line" in Available*|"") continue ;; esac
+            local name status provider
+            name=$(printf '%s' "$line" | sed -n 's/.*"\(.*\)".*/\1/p')
+            [ -z "$name" ] && continue
+            status=$(printf '%s' "$line" | sed -n 's/^[* ]*(\([^)]*\)).*/\1/p')
+            provider=$(printf '%s' "$line" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+            [ "$first" -eq 0 ] && printf ','
+            first=0
+            printf '{"name":%s,"status":%s,"provider":%s}' \
+                "$(jstr "$name")" "$(jstr "${status:-unknown}")" \
+                "$(if [ -n "$provider" ]; then jstr "$provider"; else printf 'null'; fi)"
+        done <<< "$nc_output"
+    fi
+
+    printf '],"system_extensions":['
+
+    first=1
+    local ext_output
+    if ext_output=$(systemextensionsctl list 2>/dev/null); then
+        local in_net=false
+        while IFS= read -r line; do
+            case "$line" in
+                *network_extension*) in_net=true; continue ;;
+                ---*)                in_net=false; continue ;;
+            esac
+            if $in_net; then
+                local bundle state
+                bundle=$(printf '%s' "$line" | grep -oE '[a-zA-Z0-9]+(\.[a-zA-Z0-9_-]+){2,}' | head -1)
+                state=$(printf '%s' "$line" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+                if [ -n "$bundle" ]; then
+                    [ "$first" -eq 0 ] && printf ','
+                    first=0
+                    printf '{"bundle_id":%s,"state":%s}' \
+                        "$(jstr "$bundle")" "$(jstr "${state:-}")"
+                fi
+            fi
+        done <<< "$ext_output"
+    fi
+
+    printf ']}'
+}
+
+# ══════════════════════════════════════════════════════════
+# Minor sections one-liner
+# ══════════════════════════════════════════════════════════
+
+_minor_oneliner() {
+    local loc ana ads siri
+    loc=$(_location_enabled)
+    ana=$(read_bool "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory" "AutoSubmit")
+    # AutoSubmit may not exist on newer macOS; fall back to ThirdPartyDataSubmit
+    [ "$ana" = "unset" ] && \
+        ana=$(read_bool "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory" "ThirdPartyDataSubmit")
+    ads=$(read_bool "com.apple.AdLib" "allowApplePersonalizedAdvertising")
+    siri=$(read_bool "com.apple.assistant.support" "Assistant Enabled")
+
+    printf '\n  '
+    _minor_item "Location" "$loc" "on" "off" "$Y"
+    printf '  ·  '
+    _minor_item "Analytics" "$ana" "sharing" "off" "$R"
+    printf '  ·  '
+    _minor_item "Ads" "$ads" "tracking" "off" "$R"
+    printf '  ·  '
+    _minor_item "Siri" "$siri" "on" "off" "$Y"
+    printf '\n'
+}
+
+_minor_item() {
+    local label="$1" val="$2" on_text="$3" off_text="$4" on_color="${5:-$Y}"
+    case "$val" in
+        true)       printf '%s: %b%s%b' "$label" "$on_color" "$on_text" "$Z" ;;
+        false)      printf '%s: %b%s%b' "$label" "$G" "$off_text" "$Z" ;;
+        needs_sudo) printf '%s: %bneeds sudo%b' "$label" "$D" "$Z" ;;
+        unset)      printf '%s: %bnot configured%b' "$label" "$D" "$Z" ;;
+        *)          printf '%s: %b%s%b' "$label" "$D" "$val" "$Z" ;;
+    esac
+}
+
+# ══════════════════════════════════════════════════════════
+# Gold mode sections
+# ══════════════════════════════════════════════════════════
+
+_svc_emoji() {
+    case "$1" in
+        kTCCServiceMicrophone)                   printf '🎤' ;;
+        kTCCServiceCamera)                       printf '📷' ;;
+        kTCCServiceScreenCapture)                printf '🖥 ' ;;
+        kTCCServiceSystemPolicyAllFiles)         printf '🔓' ;;
+        kTCCServiceAccessibility)                printf '♿' ;;
+        kTCCServiceBluetoothAlways)              printf '📶' ;;
+        kTCCServiceAddressBook)                  printf '📇' ;;
+        kTCCServicePhotos)                       printf '🖼 ' ;;
+        kTCCServiceSystemPolicyDownloadsFolder)  printf '📁' ;;
+        kTCCServiceListenEvent)                  printf '⌨️ ' ;;
+        *)                                       printf '📋' ;;
+    esac
+}
+
+_is_high_impact_svc() {
+    case "$1" in
+        kTCCServiceSystemPolicyAllFiles|kTCCServiceAccessibility) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+gold_dashboard() {
+    [ -z "$_TCC_DATA" ] && return
+
+    box_top "At a glance"
+    box_empty
+
+    # TCC category counts
+    local svc_list="kTCCServiceMicrophone kTCCServiceCamera kTCCServiceScreenCapture kTCCServiceSystemPolicyAllFiles kTCCServiceAccessibility kTCCServiceListenEvent kTCCServiceBluetoothAlways kTCCServiceAddressBook kTCCServicePhotos kTCCServiceSystemPolicyDownloadsFolder"
+
+    local svc count sname emoji
+    for svc in $svc_list; do
+        count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' -v s="$svc" '
+            $1 == s && $4 >= 2 && $2 !~ /^com\.apple\./ { n++ } END { print n+0 }
+        ')
+        [ "$count" -eq 0 ] && continue
+        sname=$(tcc_service "$svc")
+        emoji=$(_svc_emoji "$svc")
+        if _is_high_impact_svc "$svc"; then
+            if [ "$OUTPUT_MODE" = "report" ]; then
+                box_line "$(printf '%s  %-20s %2d apps  [!]' "$emoji" "$sname" "$count")"
+            else
+                box_line "$(printf '%s  %-20s %b%2d apps%b' "$emoji" "$sname" "$R" "$count" "$Z")"
+            fi
+        else
+            box_line "$(printf '%s  %-20s %2d apps' "$emoji" "$sname" "$count")"
+        fi
+    done
+
+    box_empty
+
+    # Suspicious count
+    if [ -n "$_SUSPICIOUS" ]; then
+        local susp_count
+        susp_count=$(printf '%s\n' "$_SUSPICIOUS" | awk 'NF { n++ } END { print n+0 }')
+        box_line "$(printf '%b⚠  %d suspicious app(s)%b' "$R" "$susp_count" "$Z")"
+    fi
+
+    # MDM count
+    local mdm_count
+    mdm_count=$(printf '%s\n' "$_AGENTS_RAW" | grep -c '^mdm|' 2>/dev/null) || mdm_count=0
+    if [ "$mdm_count" -gt 0 ]; then
+        box_line "$(printf '🏢  %d MDM agents (managed by employer)' "$mdm_count")"
+    fi
+
+    # Active network extensions count
+    if [ "$_ACTIVE_EXT_COUNT" -gt 0 ]; then
+        box_line "$(printf '🌐  %d active extension(s) inspecting traffic' "$_ACTIVE_EXT_COUNT")"
+    fi
+
+    box_empty
+
+    # Oneliner
+    local loc ana ads siri
+    loc=$(_location_enabled)
+    ana=$(read_bool "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory" "AutoSubmit")
+    [ "$ana" = "unset" ] && \
+        ana=$(read_bool "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory" "ThirdPartyDataSubmit")
+    ads=$(read_bool "com.apple.AdLib" "allowApplePersonalizedAdvertising")
+    siri=$(read_bool "com.apple.assistant.support" "Assistant Enabled")
+
+    local parts=""
+    parts="${parts}$(_minor_item "Location" "$loc" "on" "off" "$Y")"
+    parts="${parts} · $(_minor_item "Analytics" "$ana" "sharing" "off" "$R")"
+    parts="${parts} · $(_minor_item "Ads" "$ads" "tracking" "off" "$R")"
+    parts="${parts} · $(_minor_item "Siri" "$siri" "on" "off" "$Y")"
+    box_line "$parts"
+
+    box_empty
+
+    # Hidden counts
+    if ! $SHOW_APPLE; then
+        local apple_count
+        apple_count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '
+            $4 >= 2 && ($1 ~ /Liverpool|Ubiquity|FileProviderDomain|FileProviderPresence|SystemPolicyAppBundles|SystemPolicyAppData/ || $2 ~ /^com\.apple\./) { n++ }
+            END { print n+0 }
+        ')
+        [ "$apple_count" -gt 0 ] && box_line "$(printf '%b%d Apple internal entries hidden%b' "$D" "$apple_count" "$Z")"
+    fi
+
+    if ! $SHOW_DENIED; then
+        local denied_count
+        denied_count=$(printf '%s\n' "$_TCC_DATA" | awk -F'|' '$4 < 2 { n++ } END { print n+0 }')
+        [ "$denied_count" -gt 0 ] && box_line "$(printf '%b%d denied entries hidden%b' "$D" "$denied_count" "$Z")"
+    fi
+
+    box_line "$(printf '%bRun with --verbose for full details%b' "$D" "$Z")"
+
+    box_empty
+    box_bottom
+}
+
+gold_suspicious() {
+    [ -z "$_SUSPICIOUS" ] && return
+
+    box_top "Suspicious apps"
+
+    while IFS='|' read -r score client perms last_mod reasons; do
+        [ -z "$client" ] && continue
+
+        local sev_label sev_color
+        case "$score" in
+            4) sev_label="HIGH RISK"; sev_color="$R" ;;
+            3) sev_label="ELEVATED";  sev_color="$Y" ;;
+            2) sev_label="MODERATE";  sev_color="$Y" ;;
+            *) sev_label="LOW";       sev_color="$D" ;;
+        esac
+
+        card_top "$sev_label" "$sev_color"
+        card_line "$client"
+        [ "$perms" != "none" ] && card_line "Permissions:  $perms"
+        card_line "Last granted: $last_mod"
+        card_line "Reason:       $reasons"
+        card_line ""
+
+        if printf '%s' "$reasons" | grep -qF 'not found on disk'; then
+            card_line "$(printf '%bsqlite3 ~/Library/Application\\ Support/com.apple.TCC/TCC.db \\%b' "$D" "$Z")"
+            card_line "$(printf '%b  "DELETE FROM access WHERE client='"'"'%s'"'"'"%b' "$D" "$client" "$Z")"
+        else
+            card_line "$(printf '%btccutil reset All %s%b' "$D" "$client" "$Z")"
+        fi
+
+        card_bottom
+    done <<< "$_SUSPICIOUS"
+
+    box_bottom
+}
+
+_privacy_settings_url() {
+    local perms="$1"
+    local base="x-apple.systempreferences:com.apple.preference.security?"
+    case "$perms" in
+        Camera)             printf '%sPrivacy_Camera' "$base" ;;
+        Microphone)         printf '%sPrivacy_Microphone' "$base" ;;
+        "Screen Recording") printf '%sPrivacy_ScreenCapture' "$base" ;;
+        "Full Disk Access") printf '%sPrivacy_AllFiles' "$base" ;;
+        Accessibility)      printf '%sPrivacy_Accessibility' "$base" ;;
+        *)                  printf '%sPrivacy' "$base" ;;
+    esac
+}
+
+_investigate_app() {
+    local client="$1"
+    printf '\n    Searching for %s...\n' "$client"
+
+    local found
+    found=$(mdfind "kMDItemCFBundleIdentifier == '$client'" 2>/dev/null | head -1)
+    if [ -n "$found" ]; then
+        printf '    %bFound:%b %s\n' "$G" "$Z" "$found"
+        local sig
+        if sig=$(codesign -dv "$found" 2>&1); then
+            local authority team
+            authority=$(printf '%s' "$sig" | grep 'Authority=' | head -1)
+            team=$(printf '%s' "$sig" | grep 'TeamIdentifier=')
+            [ -n "$authority" ] && printf '    %s\n' "$authority"
+            [ -n "$team" ]      && printf '    %s\n' "$team"
+        else
+            printf '    %bCode signature: not signed or invalid%b\n' "$Y" "$Z"
+        fi
+    else
+        printf '    %bNot found on disk (Spotlight, /Applications)%b\n' "$R" "$Z"
+    fi
+    printf '\n'
+}
+
+_revoke_app() {
+    local client="$1" reasons="$2"
+    local is_stale=false
+    printf '%s' "$reasons" | grep -qF 'not found on disk' && is_stale=true
+
+    if $is_stale; then
+        printf '\n    %b⚠  This will permanently delete the TCC entry for %s.%b\n' "$Y" "$client" "$Z"
+        printf '       The app is not on disk, so you cannot undo this from Settings.\n'
+        printf '    Type %bdelete%b to confirm > ' "$R" "$Z"
+        local confirm
+        read confirm
+        if [ "$confirm" = "delete" ]; then
+            local db="$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+            if sqlite3 "$db" "DELETE FROM access WHERE client='$client';" 2>/dev/null; then
+                printf '    %bDeleted.%b\n' "$G" "$Z"
+            else
+                printf '    %bFailed. Try with sudo or check FDA.%b\n' "$R" "$Z"
+            fi
+        else
+            printf '    Cancelled.\n'
+        fi
+    else
+        printf '\n    Revoke all permissions for %b%s%b? [y/N] > ' "$B" "$client" "$Z"
+        local confirm
+        read -n 1 confirm
+        printf '\n'
+        case "$confirm" in
+            y|Y)
+                if tccutil reset All "$client" 2>/dev/null; then
+                    printf '    %bRevoked.%b\n' "$G" "$Z"
+                else
+                    printf '    %bFailed. The app may need to re-request permissions.%b\n' "$Y" "$Z"
+                fi ;;
+            *)
+                printf '    Cancelled.\n' ;;
+        esac
+    fi
+    printf '\n'
+}
+
+gold_suspicious_interactive() {
+    [ -z "$_SUSPICIOUS" ] && return
+    # Only run interactive if stdin is a TTY
+    if [ ! -t 0 ]; then
+        gold_suspicious
+        return
+    fi
+
+    box_top "Suspicious apps"
+
+    local quit_interactive=false
+    while IFS='|' read -r score client perms last_mod reasons; do
+        [ -z "$client" ] && continue
+
+        if $quit_interactive; then
+            local sev_label sev_color
+            case "$score" in
+                4) sev_label="HIGH RISK"; sev_color="$R" ;;
+                3) sev_label="ELEVATED";  sev_color="$Y" ;;
+                2) sev_label="MODERATE";  sev_color="$Y" ;;
+                *) sev_label="LOW";       sev_color="$D" ;;
+            esac
+            card_top "$sev_label" "$sev_color"
+            card_line "$client"
+            [ "$perms" != "none" ] && card_line "Permissions:  $perms"
+            card_line "Last granted: $last_mod"
+            card_line "Reason:       $reasons"
+            card_line ""
+            if printf '%s' "$reasons" | grep -qF 'not found on disk'; then
+                card_line "$(printf '%bsqlite3 ~/Library/Application\\ Support/com.apple.TCC/TCC.db \\%b' "$D" "$Z")"
+                card_line "$(printf '%b  "DELETE FROM access WHERE client='"'"'%s'"'"'"%b' "$D" "$client" "$Z")"
+            else
+                card_line "$(printf '%btccutil reset All %s%b' "$D" "$client" "$Z")"
+            fi
+            card_bottom
+            continue
+        fi
+
+        local sev_label sev_color
+        case "$score" in
+            4) sev_label="HIGH RISK"; sev_color="$R" ;;
+            3) sev_label="ELEVATED";  sev_color="$Y" ;;
+            2) sev_label="MODERATE";  sev_color="$Y" ;;
+            *) sev_label="LOW";       sev_color="$D" ;;
+        esac
+
+        card_top "$sev_label" "$sev_color"
+        card_line "$client"
+        [ "$perms" != "none" ] && card_line "Permissions:  $perms"
+        card_line "Last granted: $last_mod"
+        card_line "Reason:       $reasons"
+        card_line ""
+        card_line "[r] Revoke permissions"
+        card_line "[s] Open Privacy & Security settings"
+        card_line "[i] Investigate (mdfind + codesign)"
+        card_line "[n] Next"
+        card_line "[q] Quit interactive, show rest static"
+        card_bottom
+
+        local action=""
+        while true; do
+            printf '  > '
+            read -n 1 action
+            printf '\n'
+            case "$action" in
+                r) _revoke_app "$client" "$reasons"; break ;;
+                s)
+                    local single_perm="$perms"
+                    case "$perms" in *,*) single_perm="" ;; esac
+                    local url
+                    url=$(_privacy_settings_url "$single_perm")
+                    open "$url" 2>/dev/null
+                    printf '    Opened Privacy & Security settings.\n\n'
+                    break ;;
+                i) _investigate_app "$client"; break ;;
+                n) break ;;
+                q) quit_interactive=true; break ;;
+                *) printf '    Use r/s/i/n/q\n' ;;
+            esac
+        done
+    done <<< "$_SUSPICIOUS"
+
+    box_bottom
+}
+
+_mdm_vendor() {
+    local label="$1"
+    case "$label" in
+        com.crowdstrike.*)          printf 'CrowdStrike Falcon|endpoint security' ;;
+        com.microsoft.wdav*|com.microsoft.fresno*)
+                                    printf 'Microsoft Defender|endpoint security' ;;
+        com.microsoft.dlp*)         printf 'Microsoft DLP|data loss prevention' ;;
+        com.microsoft.intune*)      printf 'Microsoft Intune|MDM enrollment' ;;
+        com.googlecode.munki*)      printf 'Munki|software deployment' ;;
+        com.qualys*)                printf 'Qualys Cloud Agent|vulnerability scanner' ;;
+        com.cision*)                printf 'Cision|corporate tooling' ;;
+        com.printerlogic*)          printf 'PrinterLogic|print management' ;;
+        com.github.macadmins.Nudge*|com.github.macadmins.nudge*)
+                                    printf 'Nudge|update enforcement' ;;
+        com.jamf*)                  printf 'Jamf|MDM' ;;
+        com.mosyle*)                printf 'Mosyle|MDM' ;;
+        com.kandji*)                printf 'Kandji|MDM' ;;
+        com.addigy*)                printf 'Addigy|MDM' ;;
+        com.filewave*)              printf 'FileWave|MDM' ;;
+        *)                          printf '|' ;;
+    esac
+}
+
+gold_mdm() {
+    local mdm_entries
+    mdm_entries=$(printf '%s\n' "$_AGENTS_RAW" | grep '^mdm|' 2>/dev/null) || return
+    [ -z "$mdm_entries" ] && return
+
+    box_top "Managed by employer"
+    box_empty
+    box_line "This Mac has corporate management software."
+    box_empty
+
+    # Build vendor|description lines, then deduplicate and count
+    local vendor_lines="" total=0
+    while IFS='|' read -r _cat label _prog _ral _scope; do
+        [ -z "$label" ] && continue
+        total=$((total + 1))
+        local vendor_info
+        vendor_info=$(_mdm_vendor "$label")
+        local vname="${vendor_info%%|*}"
+        local vdesc="${vendor_info#*|}"
+        [ -z "$vname" ] && vname="Other ($label)" && vdesc="unknown"
+        vendor_lines="${vendor_lines}${vname}|${vdesc}
+"
+    done <<< "$mdm_entries"
+
+    # Unique vendors with counts
+    local unique_vendors=0
+    local seen=""
+    while IFS='|' read -r vname vdesc; do
+        [ -z "$vname" ] && continue
+        case "$seen" in *"|${vname}|"*) continue ;; esac
+        seen="${seen}|${vname}|"
+        unique_vendors=$((unique_vendors + 1))
+
+        local vc
+        vc=$(printf '%s\n' "$vendor_lines" | grep -cF "${vname}|") || vc=1
+        local suffix=""
+        [ "$vc" -gt 1 ] && suffix=" ($vc)"
+        box_line "$(printf '%-28s %b%s%b%s' "$vname" "$D" "$vdesc" "$Z" "$suffix")"
+    done <<< "$vendor_lines"
+
+    box_empty
+    box_line "$(printf '%b%d vendor(s), %d background processes%b' "$D" "$unique_vendors" "$total" "$Z")"
+    box_line "$(printf '%bThese run at every boot. Removal requires IT.%b' "$D" "$Z")"
+    box_line "$(printf '%bUse --verbose for individual processes.%b' "$D" "$Z")"
+    box_empty
+    box_bottom
+}
+
+gold_network() {
+    [ "$_ACTIVE_EXT_COUNT" -eq 0 ] && return
+
+    box_top "Active network extensions"
+    box_empty
+    box_line "These extensions can inspect network traffic or monitor endpoints."
+    box_empty
+
+    while IFS='|' read -r sec bundle translated; do
+        [ -z "$bundle" ] && continue
+        local desc="inspects network traffic"
+        [ "$sec" = "endpoint" ] && desc="endpoint security"
+
+        local friendly=""
+        case "$bundle" in
+            com.microsoft.wdav.netext*)    friendly="Microsoft Defender" ;;
+            com.microsoft.wdav.epsext*)    friendly="Microsoft Defender" ;;
+            com.cisco.anyconnect*)         friendly="Cisco AnyConnect" ;;
+            com.crowdstrike.falcon*)       friendly="CrowdStrike Falcon" ;;
+            com.nordvpn*)                  friendly="NordVPN" ;;
+            ch.protonvpn*)                 friendly="ProtonVPN" ;;
+        esac
+
+        if [ -n "$friendly" ]; then
+            box_line "$(printf '%b⚠%b  %-24s %b%s%b' "$Y" "$Z" "$friendly" "$D" "$bundle" "$Z")"
+        else
+            box_line "$(printf '%b⚠%b  %s' "$Y" "$Z" "$bundle")"
+        fi
+        box_line "$(printf '   %b%s%b' "$D" "$desc" "$Z")"
+        box_empty
+    done <<< "$_ACTIVE_EXT_DATA"
+
+    local summary="${_ACTIVE_EXT_COUNT} active"
+    [ "$_INACTIVE_EXT_COUNT" -gt 0 ] && summary="${summary} · ${_INACTIVE_EXT_COUNT} inactive (use --verbose)"
+    box_line "$(printf '%b%s%b' "$D" "$summary" "$Z")"
+    box_empty
+    box_bottom
+}
+
+# ══════════════════════════════════════════════════════════
+# Banner, usage, main
+# ══════════════════════════════════════════════════════════
+
+print_banner() {
+    local ver host
+    ver=$(sw_vers -productVersion 2>/dev/null || printf 'unknown')
+    host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown')
+
+    printf '\n%bprivdoc%b v%s\n' "$B" "$Z" "$VERSION"
+    printf '%b──────────────────────────────────────%b\n' "$D" "$Z"
+    printf 'Host:    %s\n' "$host"
+    printf 'macOS:   %s\n' "$ver"
+    printf 'Date:    %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+    if $HAS_FDA; then
+        printf 'FDA:     %byes%b\n' "$G" "$Z"
+    else
+        printf 'FDA:     %bno%b (limited results)\n' "$R" "$Z"
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+privdoc — macOS privacy audit tool
+
+Usage: privdoc [OPTIONS]
+
+By default, shows only actionable findings (suspicious apps,
+MDM software, active network extensions). Use --verbose for
+full detail.
+
+Output modes:
+    --verbose       Full audit (TCC list, launch agents, etc.)
+    --interactive   Prompt actions on suspicious apps (TTY only)
+    --raw           Unfiltered v0.1 output
+
+Categories (imply --verbose):
+    --tcc           App permissions (camera, mic, FDA, etc.)
+    --location      Location Services settings
+    --analytics     Diagnostics & analytics opt-ins
+    --ads           Apple ad tracking
+    --siri          Siri & dictation data
+    --agents        Launch agents & daemons
+    --network       Network extensions (VPN, content filters)
+
+Filters (imply --verbose):
+    --all           Include DENIED permissions
+    --include-apple Include Apple internal services
+
+Other:
+    --report        Plain text output (no colors, pipeable)
+    --json          JSON structured output
+    --debug-cache   Show bundle ID cache diagnostics
+    --help, -h      Show this help
+    --version, -v   Show version
+
+Examples:
+    privdoc                     Quick actionable overview
+    privdoc --verbose           Full audit with all details
+    privdoc --interactive       Review suspicious apps one by one
+    privdoc --verbose --all     Full audit including denied perms
+    privdoc --json > audit.json Export as JSON
+EOF
+}
+
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --tcc)           RUN_TCC=true;       RUN_ALL=false ;;
+            --location)      RUN_LOCATION=true;  RUN_ALL=false ;;
+            --analytics)     RUN_ANALYTICS=true; RUN_ALL=false ;;
+            --ads)           RUN_ADS=true;       RUN_ALL=false ;;
+            --siri)          RUN_SIRI=true;      RUN_ALL=false ;;
+            --agents)        RUN_AGENTS=true;    RUN_ALL=false ;;
+            --network)       RUN_NETWORK=true;   RUN_ALL=false ;;
+            --all)           SHOW_DENIED=true ;;
+            --include-apple) SHOW_APPLE=true ;;
+            --verbose)       VERBOSE=true ;;
+            --interactive)   INTERACTIVE=true ;;
+            --raw)           RAW_MODE=true; SHOW_DENIED=true; SHOW_APPLE=true ;;
+            --debug-cache)   DEBUG_CACHE=true
+                             if [ -n "${2:-}" ] && [ "${2#--}" = "$2" ]; then
+                                 DEBUG_CACHE_BID="$2"; shift
+                             fi ;;
+            --report)        OUTPUT_MODE="report" ;;
+            --json)          OUTPUT_MODE="json" ;;
+            --help|-h)       usage; exit 0 ;;
+            --version|-v)    printf 'privdoc %s\n' "$VERSION"; exit 0 ;;
+            "")  ;;
+            *)
+                printf 'privdoc: unknown option: %s\n\n' "$1" >&2
+                usage >&2
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    # Flags that filter/expand verbose content imply --verbose
+    if ! $RUN_ALL || $SHOW_DENIED || $SHOW_APPLE; then
+        VERBOSE=true
+    fi
+}
+
+run_verbose() {
+    print_banner
+    check_fda || true
+
+    if $RAW_MODE; then
+        # v0.1 behavior: no summary, no suspicious, no filtering
+        if $RUN_ALL || $RUN_TCC;       then audit_tcc; fi
+        if $RUN_ALL || $RUN_LOCATION;  then audit_location; fi
+        if $RUN_ALL || $RUN_ANALYTICS; then audit_analytics; fi
+        if $RUN_ALL || $RUN_ADS;       then audit_ads; fi
+        if $RUN_ALL || $RUN_SIRI;      then audit_siri; fi
+        if $RUN_ALL || $RUN_AGENTS;    then audit_launch_agents; fi
+        if $RUN_ALL || $RUN_NETWORK;   then audit_network_extensions; fi
+    else
+        # Gold sections first
+        gold_dashboard
+        [ -n "$_SUSPICIOUS" ] && gold_suspicious
+
+        # Then full detail
+        if $RUN_ALL || $RUN_TCC; then
+            audit_tcc
+        fi
+        if $RUN_ALL; then
+            _minor_oneliner
+        else
+            $RUN_LOCATION  && audit_location
+            $RUN_ANALYTICS && audit_analytics
+            $RUN_ADS       && audit_ads
+            $RUN_SIRI      && audit_siri
+        fi
+        if $RUN_ALL || $RUN_AGENTS;  then audit_launch_agents; fi
+        if $RUN_ALL || $RUN_NETWORK; then audit_network_extensions; fi
+    fi
+
+    printf '\n'
+}
+
+run_gold() {
+    print_banner
+    check_fda || true
+    gold_dashboard
+    if $INTERACTIVE; then
+        gold_suspicious_interactive
+    else
+        gold_suspicious
+    fi
+    gold_mdm
+    gold_network
+    printf '\n'
+}
+
+run_json() {
+    local ver host
+    ver=$(sw_vers -productVersion 2>/dev/null || printf 'unknown')
+    host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'unknown')
+
+    printf '{"version":%s,"timestamp":%s,"hostname":%s,"macos_version":%s,"full_disk_access":%s' \
+        "$(jstr "$VERSION")" \
+        "$(jstr "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" \
+        "$(jstr "$host")" \
+        "$(jstr "$ver")" \
+        "$(jbool "$HAS_FDA")"
+
+    # Summary and suspicious always in JSON
+    printf ',"summary":'
+    _summary_json
+    if [ -n "$_SUSPICIOUS" ]; then
+        printf ',"suspicious":['
+        _suspicious_json
+        printf ']'
+    fi
+
+    if $RUN_ALL || $RUN_TCC;       then printf ',"tcc":[';              audit_tcc;               printf ']'; fi
+    if $RUN_ALL || $RUN_LOCATION;  then printf ',"location":';          audit_location;                      fi
+    if $RUN_ALL || $RUN_ANALYTICS; then printf ',"analytics":';         audit_analytics;                     fi
+    if $RUN_ALL || $RUN_ADS;       then printf ',"ads":';               audit_ads;                           fi
+    if $RUN_ALL || $RUN_SIRI;      then printf ',"siri":';              audit_siri;                          fi
+    if $RUN_ALL || $RUN_AGENTS;    then printf ',"launch_agents":[';    audit_launch_agents;     printf ']'; fi
+    if $RUN_ALL || $RUN_NETWORK;   then printf ',"network_extensions":'; audit_network_extensions;           fi
+
+    printf '}\n'
+}
+
+main() {
+    parse_args "${@-}"
+    setup_colors
+
+    [ -r "$SYS_TCC" ] && HAS_FDA=true
+
+    # Load data
+    load_tcc_data
+
+    if $DEBUG_CACHE; then
+        setup_colors
+        load_tcc_data
+        debug_bundle_cache "$DEBUG_CACHE_BID"
+        exit 0
+    fi
+
+    if ! $RAW_MODE; then
+        build_bundle_cache
+        detect_suspicious
+        load_agents
+        load_network_extensions
+    fi
+
+    if [ "$OUTPUT_MODE" = "json" ]; then
+        run_json
+    elif $RAW_MODE; then
+        run_verbose
+    elif $VERBOSE; then
+        run_verbose
+    else
+        run_gold
+    fi
+}
+
+main "${@-}"
