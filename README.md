@@ -1,6 +1,6 @@
 # privdoc
 
-> See everything your Mac is sharing. One bash script. The audit your IT department runs on you — pointed the other way.
+> Apple scattered your privacy across 14 panels. That's not bad design — that's the design. See everything your Mac is sharing, in one screen.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Shell: bash](https://img.shields.io/badge/shell-bash-1f425f.svg)](https://www.gnu.org/software/bash/)
